@@ -8,9 +8,11 @@ from pyglet import gl
 
 try:
 	from .Match import Match
-	from . import tournament_setup
+	from . import games, season_logo, tournament_setup
 except ImportError:
 	from Match import Match
+	import games
+	import season_logo
 	import tournament_setup
 
 WHITE = (255, 255, 255)
@@ -27,7 +29,6 @@ BRACKET_FILENAME = "bracket.txt"
 FIELD_WIDTH = 1920
 FIELD_HEIGHT = 1080
 CONNECTOR_LINE_WIDTH = 5
-MIN_BOX_WIDTH_FRACTION = 0.075  # box width floor for match boxes, which only show short labels
 BRACKET_AREA_FRACTION = 0.74  # matches/brackets are confined to this much of the width; the rest is the alliance table
 FINAL_STACK_GAP_FRACTION = 0.02  # vertical gap between stacked finals-series boxes (F1/F2/F3, GF1/GF2)
 
@@ -148,8 +149,7 @@ def write_bracket(state: dict) -> Path:
 def _serialize_breakdown(breakdown):
 	if not breakdown:
 		return ""
-	keys = ("goal", "exc", "p1", "p2", "major_foul", "minor_foul")
-	return ";".join(f"{key}:{breakdown.get(key, 0)}" for key in keys)
+	return ";".join(f"{key}:{breakdown.get(key, 0)}" for key in games.get_game().BREAKDOWN_KEYS)
 
 
 def _deserialize_breakdown(text):
@@ -444,6 +444,8 @@ def create_controls(state: dict, font_name: str, window, build_topology, on_run=
 
 
 BOX_GREY = (70, 74, 80)
+PENDING_RED = (166, 25, 25)
+PENDING_BLUE = (26, 30, 171)
 
 
 def box_color(match: Match) -> tuple:
@@ -483,6 +485,59 @@ def _build_edges(topology):
 	return edges
 
 
+def _compute_bracket_layout(topology, matches_by_batch, bracket_type, width, height):
+	active = {index: entry for index, entry in enumerate(topology) if index in matches_by_batch}
+	if not active:
+		return {}
+	bracket_width = width * BRACKET_AREA_FRACTION
+	margin_x = bracket_width * 0.02
+	rounds = sorted({entry["round"] for entry in active.values() if entry.get("group") != "GF" and entry["match_type"] != "F"})
+	columns = {round_number: index for index, round_number in enumerate(rounds)}
+	final_column = len(columns)
+	column_count = final_column + 1
+	available_width = bracket_width - 2 * margin_x
+	gap = bracket_width * 0.025 if column_count > 1 else 0
+	box_w = (available_width - gap * (column_count - 1)) / column_count
+	box_w = min(box_w, bracket_width * 0.72) if column_count == 1 else box_w
+	column_centers = [
+		bracket_width / 2 if column_count == 1 else margin_x + box_w / 2 + index * (box_w + gap)
+		for index in range(column_count)
+	]
+
+	groups = {}
+	finals = []
+	for index, entry in active.items():
+		if entry.get("group") == "GF" or entry["match_type"] == "F":
+			finals.append(index)
+		else:
+			group = entry.get("group", "MAIN") if bracket_type == "double" else "MAIN"
+			groups.setdefault((group, entry["round"]), []).append(index)
+
+	has_lower = any(group == "LB" for group, _round in groups)
+	regions = {"MAIN": (height * 0.90, height * 0.06)}
+	if has_lower:
+		regions.update(WB=(height * 0.93, height * 0.56), LB=(height * 0.44, height * 0.07))
+	else:
+		regions.update(WB=(height * 0.90, height * 0.10))
+	box_h = height * 0.12
+	for (group, _round), indices in groups.items():
+		top, bottom = regions[group]
+		box_h = min(box_h, (top - bottom) / len(indices) * 0.8)
+	final_gap = height * FINAL_STACK_GAP_FRACTION
+	if len(finals) > 1:
+		box_h = min(box_h, (height * 0.43 - final_gap * (len(finals) - 1)) / (len(finals) - 0.5))
+
+	positions = {}
+	for (group, round_number), indices in groups.items():
+		top, bottom = regions[group]
+		slot_height = (top - bottom) / len(indices)
+		for row, index in enumerate(indices):
+			positions[index] = (column_centers[columns[round_number]], top - (row + 0.5) * slot_height, box_w, box_h)
+	for order, index in enumerate(sorted(finals)):
+		positions[index] = (column_centers[final_column], height * 0.5 - order * (box_h + final_gap), box_w, box_h)
+	return positions
+
+
 def create_field_renderer(window, state: dict, font_name: str, build_topology):
 	width = window.width
 	height = window.height
@@ -492,110 +547,8 @@ def create_field_renderer(window, state: dict, font_name: str, build_topology):
 		"ELIMINATION BRACKET", font_name=font_name, font_size=int(40 * height / 1080), weight="bold",
 		x=width * 0.015, y=height * 0.97, anchor_x="left", anchor_y="center", color=WHITE,
 	)
-	logo_image = pyglet.image.load(str(Path(__file__).resolve().parents[1] / "resources" / "liftoff_logo.png"))
-	logo = pyglet.sprite.Sprite(logo_image)
-
-	def _column_centers(num_columns, box_w):
-		"""Evenly spreads num_columns box-centers across the bracket area, edge-to-edge with margin."""
-		margin = bracket_width * 0.02
-		if num_columns <= 1:
-			return [bracket_width / 2]
-		pitch = (bracket_width - 2 * margin - box_w) / (num_columns - 1)
-		return [margin + box_w / 2 + column * pitch for column in range(num_columns)]
-
-	def _grown_box_width(num_columns, base_box_w, gap_scale):
-		"""Box width that fills the same total span as base_box_w but with gap_scale x the gap."""
-		margin = bracket_width * 0.02
-		gap_count = num_columns - 1
-		if gap_count <= 0:
-			return base_box_w
-		base_gap = (bracket_width - 2 * margin - base_box_w) / gap_count - base_box_w
-		new_gap = base_gap * gap_scale
-		return (bracket_width - 2 * margin - gap_count * new_gap) / (1 + gap_count)
-
-	def _layout_group(indices_by_round, center_x_by_round, box_w, y_top, y_bottom):
-		"""Places each round's matches in its aligned column, evenly stacked within [y_bottom, y_top]."""
-		positions = {}
-		for round_number, indices in indices_by_round.items():
-			center_x = center_x_by_round[round_number]
-			slot_height = (y_top - y_bottom) / len(indices)
-			for row, batch_index in enumerate(indices):
-				center_y = y_top - (row + 0.5) * slot_height
-				box_h = min(slot_height * 0.72, height * 0.12)
-				positions[batch_index] = (center_x, center_y, box_w, box_h)
-		return positions
-
-	def _compute_layout(topology):
-		base_box_w = width * MIN_BOX_WIDTH_FRACTION
-		if state["bracket_type"] == "double":
-			wb_rounds: dict[int, list[int]] = {}
-			lb_rounds: dict[int, list[int]] = {}
-			gf_indices = []
-			for index, entry in enumerate(topology):
-				group = entry.get("group")
-				if group == "WB":
-					wb_rounds.setdefault(entry["round"], []).append(index)
-				elif group == "LB":
-					lb_rounds.setdefault(entry["round"], []).append(index)
-				elif group == "GF":
-					gf_indices.append((entry["round"], index))
-
-			# Winner- and loser-bracket rounds share the same columns so round 1/2/3 of each
-			# align vertically. The loser-bracket final has no matching WB round; rather than
-			# reserving it a whole column, it shares the last aligned column (the round before
-			# it, right underneath) and sits vertically in line with F2.
-			aligned_rounds = sorted(wb_rounds) or sorted(lb_rounds)
-			num_columns = max(1, len(aligned_rounds))
-			total_columns = num_columns + 1  # winner/loser-bracket columns plus the finals column
-			box_w = _grown_box_width(total_columns, base_box_w, 0.5)
-			centers = _column_centers(total_columns, box_w)
-
-			column_of_round = dict(zip(aligned_rounds, centers[:num_columns]))
-			positions = {}
-			positions.update(_layout_group(wb_rounds, column_of_round, box_w, height * 0.93, height * 0.56))
-			aligned_lb_rounds = {r: v for r, v in lb_rounds.items() if r in column_of_round}
-			positions.update(_layout_group(aligned_lb_rounds, column_of_round, box_w, height * 0.44, height * 0.07))
-
-			gf_indices.sort()
-			gf_center_x = centers[-1]
-			gf_box_h = box_w * 0.4
-			gf_center_ys = []
-			for order, (_round_number, index) in enumerate(gf_indices):
-				center_y = height * 0.53 - order * (gf_box_h + height * FINAL_STACK_GAP_FRACTION)
-				positions[index] = (gf_center_x, center_y, box_w, gf_box_h)
-				gf_center_ys.append(center_y)
-
-			last_round = max(aligned_rounds, default=0)
-			final_center_x = column_of_round.get(last_round, gf_center_x)
-			extra_lb_rounds = sorted(r for r in lb_rounds if r not in column_of_round)
-			for offset, round_number in enumerate(extra_lb_rounds):
-				f2_index = min(offset + 1, len(gf_center_ys) - 1) if gf_center_ys else 0
-				center_y = gf_center_ys[f2_index] if gf_center_ys else height * 0.48
-				for batch_index in lb_rounds[round_number]:
-					positions[batch_index] = (final_center_x, center_y, box_w, gf_box_h)
-			return positions
-
-		# Single elimination: normal rounds get even columns, with half the current gap
-		# between them (freeing width spent on larger boxes); the finals series (F1/F2/F3)
-		# stacks vertically with F1 at screen-center instead of spreading across full height.
-		rounds: dict[int, list[int]] = {}
-		for index, entry in enumerate(topology):
-			rounds.setdefault(entry["round"], []).append(index)
-		if not rounds:
-			return {}
-		final_indices = rounds.pop(max(rounds), [])
-		num_columns = len(rounds) + 1
-		box_w = _grown_box_width(num_columns, base_box_w, 0.5)
-		centers = _column_centers(num_columns, box_w)
-		column_of_round = dict(zip(sorted(rounds), centers[:-1]))
-		positions = _layout_group(rounds, column_of_round, box_w, height * 0.90, height * 0.06)
-
-		final_center_x = centers[-1]
-		final_box_h = box_w * 0.4
-		for order, batch_index in enumerate(final_indices):
-			center_y = height * 0.5 - order * (final_box_h + height * FINAL_STACK_GAP_FRACTION)
-			positions[batch_index] = (final_center_x, center_y, box_w, final_box_h)
-		return positions
+	logo_image = season_logo.load_image()
+	logo = season_logo.SeasonLogo(logo_image)
 
 	def _draw_alliance_table(alliance_lookup, teams):
 		"""Alliance number + team name reference table, confined to the top-right corner."""
@@ -640,8 +593,10 @@ def create_field_renderer(window, state: dict, font_name: str, build_topology):
 			return
 		alliance_lookup = get_alliance_lookup(state)
 		topology = build_topology(len(alliance_lookup))
-		positions = _compute_layout(topology)
 		matches_by_batch = {match.batch: match for match in bracket}
+		positions = _compute_bracket_layout(topology, matches_by_batch, state["bracket_type"], width, height)
+		if not positions:
+			return
 		teams = state["teams"]
 		alliance_by_pair = {frozenset(pair): seed for seed, pair in alliance_lookup.items()}
 		_draw_alliance_table(alliance_lookup, teams)
@@ -664,8 +619,9 @@ def create_field_renderer(window, state: dict, font_name: str, build_topology):
 			logo_top = height * 0.965
 			logo_size = max(0.0, min(logo_top - logo_bottom, box_w * 1.3))
 			if logo_size > 0:
-				logo.scale_x = logo_size / logo_image.width
-				logo.scale_y = logo_size / logo_image.height
+				logo.refresh()
+				logo.scale_x = logo_size / logo.image.width
+				logo.scale_y = logo_size / logo.image.height
 				logo.x = finals_center_x - logo_size / 2
 				logo.y = logo_bottom
 				logo.draw()
@@ -677,10 +633,16 @@ def create_field_renderer(window, state: dict, font_name: str, build_topology):
 				continue
 			src_x, src_y, _w, _h = positions[src_index]
 			dst_x, dst_y, _w, _h = positions[dst_index]
-			start_x = src_x + (box_w / 2 if dst_x >= src_x else -box_w / 2)
-			end_x = dst_x - (box_w / 2 if dst_x >= src_x else -box_w / 2)
+			if src_x == dst_x:
+				start_x, end_x = src_x, dst_x
+				start_y = src_y - box_h / 2 if dst_y < src_y else src_y + box_h / 2
+				end_y = dst_y + box_h / 2 if dst_y < src_y else dst_y - box_h / 2
+			else:
+				start_x = src_x + (box_w / 2 if dst_x >= src_x else -box_w / 2)
+				end_x = dst_x - (box_w / 2 if dst_x >= src_x else -box_w / 2)
+				start_y, end_y = src_y, dst_y
 			line = pyglet.shapes.Line(
-				start_x, src_y, end_x, dst_y, thickness=CONNECTOR_LINE_WIDTH, color=(110, 114, 120)
+				start_x, start_y, end_x, end_y, thickness=CONNECTOR_LINE_WIDTH, color=(110, 114, 120)
 			)
 			line.draw()
 
@@ -698,6 +660,13 @@ def create_field_renderer(window, state: dict, font_name: str, build_topology):
 			title_w = box_w * 0.22
 			score_w = box_w * 0.20
 			teams_w = box_w - title_w - score_w
+			if not match.played:
+				pyglet.shapes.Rectangle(
+					box_left + title_w, center_y, teams_w, box_h / 2, color=PENDING_RED,
+				).draw()
+				pyglet.shapes.Rectangle(
+					box_left + title_w, box_bottom, teams_w, box_h / 2, color=PENDING_BLUE,
+				).draw()
 			font_size = max(8, min(int(box_h * 0.20), int(box_w * 0.09)))
 			teams_font_size = max(7, int(font_size * 0.75))
 			entry = topology[index]
@@ -707,22 +676,38 @@ def create_field_renderer(window, state: dict, font_name: str, build_topology):
 				weight="bold", x=box_left + title_w / 2, y=center_y,
 				anchor_x="center", anchor_y="center", color=WHITE,
 			)
-			teams_label = pyglet.text.Label(
-				_slot_text(entry["red"], match.red_team_1, match.red_team_2, matches_by_batch, alliance_by_pair)
-				+ "\n"
-				+ _slot_text(entry["blue"], match.blue_team_1, match.blue_team_2, matches_by_batch, alliance_by_pair),
-				font_name=font_name, font_size=teams_font_size, weight="bold",
-				x=box_left + title_w + teams_w / 2, y=center_y, width=teams_w * 0.96,
-				multiline=True, align="center", anchor_x="center", anchor_y="center", color=WHITE,
-			)
+			red_text = _slot_text(entry["red"], match.red_team_1, match.red_team_2, matches_by_batch, alliance_by_pair)
+			blue_text = _slot_text(entry["blue"], match.blue_team_1, match.blue_team_2, matches_by_batch, alliance_by_pair)
+			if match.played:
+				teams_labels = [pyglet.text.Label(
+					red_text + "\n" + blue_text,
+					font_name=font_name, font_size=teams_font_size, weight="bold",
+					x=box_left + title_w + teams_w / 2, y=center_y, width=teams_w * 0.96,
+					multiline=True, align="center", anchor_x="center", anchor_y="center", color=WHITE,
+				)]
+			else:
+				teams_labels = []
+				for team_text, y in ((red_text, center_y + box_h / 4), (blue_text, center_y - box_h / 4)):
+					label = pyglet.text.Label(
+						team_text, font_name=font_name, font_size=teams_font_size, weight="bold",
+						x=box_left + title_w + teams_w / 2, y=y,
+						anchor_x="center", anchor_y="center", color=WHITE,
+					)
+					while label.content_width > teams_w * 0.96 and label.font_size > 1:
+						label.font_size -= 1
+					teams_labels.append(label)
 			score_text = f"{max(0, match.red_score)}-{max(0, match.blue_score)}" if match.played else "-"
 			score_label = pyglet.text.Label(
 				score_text, font_name=font_name, font_size=font_size, weight="bold",
 				x=box_left + title_w + teams_w + score_w / 2, y=center_y,
 				anchor_x="center", anchor_y="center", color=WHITE,
 			)
+			for label, available_width in ((title_label, title_w), (score_label, score_w)):
+				while label.content_width > available_width * 0.9 and label.font_size > 1:
+					label.font_size -= 1
 			title_label.draw()
-			teams_label.draw()
+			for teams_label in teams_labels:
+				teams_label.draw()
 			score_label.draw()
 
 	return draw

@@ -1,3 +1,4 @@
+import copy
 import math
 from pathlib import Path
 
@@ -8,11 +9,15 @@ try:
 	from . import (
 		control_display_match,
 		control_display_solo,
+		games,
+		season_logo,
 		field_display_match,
 		field_display_solo,
 		tournament_setup,
 		generate_schedule,
 		match_schedule,
+		match_flow,
+		match_field_stages,
 		alliance_selection,
 		elimination_bracket_common,
 		elimination_bracket_single,
@@ -22,17 +27,20 @@ try:
 		analyze_schedule,
 		schedule_io,
 		scoring_common,
-		serialInterface,
 		sound_effects,
 	)
 except ImportError:
 	import control_display_match
 	import control_display_solo
+	import games
+	import season_logo
 	import field_display_match
 	import field_display_solo
 	import tournament_setup
 	import generate_schedule
 	import match_schedule
+	import match_flow
+	import match_field_stages
 	import alliance_selection
 	import elimination_bracket_common
 	import elimination_bracket_single
@@ -42,12 +50,11 @@ except ImportError:
 	import analyze_schedule
 	import schedule_io
 	import scoring_common
-	import serialInterface
 	import sound_effects
 
 
-Font.texture_width = 1024
-Font.texture_height = 1024
+Font.texture_width = 2048
+Font.texture_height = 2048
 pyglet.font.add_file(str(Path(__file__).resolve().parents[1] / "resources" / "freesansbold.ttf"))
 FONT_NAME = "FreeSans"
 
@@ -59,7 +66,7 @@ WHITE = (255, 255, 255)
 GOLD = (255, 204, 0)
 BACKGROUND = (24, 27, 32)
 TAB_INACTIVE = (65, 70, 78)
-APP_ICON = pyglet.image.load(str(Path(__file__).resolve().parents[1] / "resources" / "liftoff_logo.png"))
+APP_ICON = season_logo.load_image()
 
 # Weights for picking the best of several generated schedule iterations: lower
 # (back_to_back * X) + (repeat_partners * Y) + (repeat_opponents * Z) wins.
@@ -110,6 +117,7 @@ def create_field_display(state: dict):
 	match_renderer = field_display_match.create_renderer(
 		window, state["modes"]["MATCH"], FONT_NAME, state
 	)
+	match_stage_renderer = match_field_stages.create_renderer(window, state, FONT_NAME)
 	solo_renderer = field_display_solo.create_renderer(
 		window, state["modes"]["SOLO"], FONT_NAME
 	)
@@ -123,9 +131,15 @@ def create_field_display(state: dict):
 		window, state, FONT_NAME, lambda alliance_count: build_bracket_topology(state, alliance_count)
 	)
 	event_results_renderer = create_event_results_field_renderer(window, state, FONT_NAME)
+	field_game = games.SELECTED_GAME
 
 	@window.event
 	def on_draw():
+		nonlocal field_game, match_renderer, solo_renderer
+		if field_game != games.SELECTED_GAME:
+			field_game = games.SELECTED_GAME
+			match_renderer = field_display_match.create_renderer(window, state["modes"]["MATCH"], FONT_NAME, state)
+			solo_renderer = field_display_solo.create_renderer(window, state["modes"]["SOLO"], FONT_NAME)
 		if state["active_mode"] == "SOLO":
 			solo_renderer()
 		elif state["active_mode"] == "TOURNAMENT SETUP":
@@ -140,6 +154,8 @@ def create_field_display(state: dict):
 			elimination_bracket_renderer()
 		elif state["active_mode"] == "EVENT RESULTS":
 			event_results_renderer()
+		elif state.get("match_stage") != "running":
+			match_stage_renderer()
 		else:
 			match_renderer()
 
@@ -166,8 +182,8 @@ def create_event_results_field_renderer(window, state: dict, font_name: str):
 	)
 	# Same size/position as the match field display's center logo.
 	logo_size = 600 * scale_y
-	logo_image = pyglet.image.load(str(Path(__file__).resolve().parents[1] / "resources" / "liftoff_logo.png"))
-	logo = pyglet.sprite.Sprite(logo_image)
+	logo_image = season_logo.load_image()
+	logo = season_logo.SeasonLogo(logo_image)
 	logo.scale_x = logo_size / logo_image.width
 	logo.scale_y = logo_size / logo_image.height
 	logo.x = (width - logo_size) / 2
@@ -227,8 +243,8 @@ def create_event_results_controls(state: dict, font_name: str, window):
 	logo_region_left = 330 * scale_x
 	logo_region_right = 860 * scale_x
 	logo_size = min(logo_region_right - logo_region_left, 555) * 0.9
-	logo_image = pyglet.image.load(str(Path(__file__).resolve().parents[1] / "resources" / "liftoff_logo.png"))
-	logo = pyglet.sprite.Sprite(logo_image)
+	logo_image = season_logo.load_image()
+	logo = season_logo.SeasonLogo(logo_image)
 	logo.scale_x = logo_size / logo_image.width
 	logo.scale_y = logo_size / logo_image.height
 	logo.x = (logo_region_left + logo_region_right) / 2 - logo_size / 2
@@ -287,28 +303,79 @@ def create_control_display(state: dict, field_window):
 	)
 	mode_controls = {
 		"MATCH": control_display_match.create_controls(
-			window, state["modes"]["MATCH"], FONT_NAME
+			window, state["modes"]["MATCH"], FONT_NAME, state.get("match_controls_flipped", False)
 		),
 		"SOLO": control_display_solo.create_controls(
 			state["modes"]["SOLO"], FONT_NAME, window
 		),
 	}
-	setup_controls = tournament_setup.create_controls(state, FONT_NAME, window)
+
+	def on_game_change(previous_game):
+		icon = season_logo.load_image()
+		window.set_icon(icon)
+		field_window.set_icon(icon)
+		connected = state["arduino"] is not None
+		if connected:
+			try:
+				previous_game.disconnect_controller(state)
+			except Exception as error:
+				print(f"Could not disconnect field controller: {error}")
+				state["arduino"] = None
+		try:
+			state["arduino"] = games.get_game().connect_controller()
+		except Exception as error:
+			state["arduino"] = None
+			print(f"Field controller not connected, using manual controls: {error}")
+		for mode_state in state["modes"].values():
+			games.get_game().reset_scores(mode_state)
+			mode_state["timer_state"] = 0
+			mode_state["timer_started_at"] = 0.0
+		mode_controls["MATCH"] = control_display_match.create_controls(window, state["modes"]["MATCH"], FONT_NAME, state.get("match_controls_flipped", False))
+		mode_controls["SOLO"] = control_display_solo.create_controls(state["modes"]["SOLO"], FONT_NAME, window)
+		window.invalid = True
+		field_window.invalid = True
+
+	setup_controls = tournament_setup.create_controls(state, FONT_NAME, window, on_game_change)
+	test_restore_game = None
+	test_restore_modes = None
+
+	def restore_test_game():
+		nonlocal test_restore_game, test_restore_modes
+		if test_restore_game is None:
+			return
+		previous_game = games.get_game()
+		games.select_game(test_restore_game)
+		on_game_change(previous_game)
+		for mode_name, saved_mode in test_restore_modes.items():
+			mode_state = state["modes"][mode_name]
+			for side in ("red", "blue"):
+				mode_state[side].clear()
+				mode_state[side].update(saved_mode[side])
+			for key in set(mode_state) - set(saved_mode):
+				del mode_state[key]
+			for key, value in saved_mode.items():
+				if key not in ("red", "blue"):
+					mode_state[key] = value
+		test_restore_game = None
+		test_restore_modes = None
 
 	def team_name_lookup(team_id):
-		for team in state["teams"]:
+		teams = state.get("test_teams", []) if state.get("current_match_source") == "test" else state["teams"]
+		for team in teams:
 			if team.eventID == team_id:
 				return team.name
 		return f"Unknown team {team_id}"
 
 	def run_match(match):
+		if state.get("current_match_source") == "test" and state.get("current_match") is not None and match is not state["current_match"]:
+			restore_test_game()
 		mode_state = state["modes"]["MATCH"]
-		for team in ("red", "blue"):
-			mode_state[team].update(goal=0, exc=0, p1=0, p2=0, major_foul=0, minor_foul=0)
+		games.get_game().reset_scores(mode_state)
 		mode_state["timer_state"] = 0
 		mode_state["timer_started_at"] = 0.0
 		state["current_match"] = match
 		state["current_match_source"] = "schedule"
+		state["match_stage"] = "preview"
 		state["active_mode"] = "MATCH"
 		window.invalid = True
 		field_window.invalid = True
@@ -316,14 +383,16 @@ def create_control_display(state: dict, field_window):
 	def edit_match(match):
 		if not match.played:
 			return
+		restore_test_game()
 		mode_state = state["modes"]["MATCH"]
-		empty_breakdown = {"goal": 0, "exc": 0, "p1": 0, "p2": 0, "major_foul": 0, "minor_foul": 0}
+		empty_breakdown = games.get_game().new_scores()
 		mode_state["red"].update(match.red_breakdown or empty_breakdown)
 		mode_state["blue"].update(match.blue_breakdown or empty_breakdown)
 		mode_state["timer_state"] = 2
 		mode_state["timer_started_at"] = 0.0
 		state["current_match"] = match
 		state["current_match_source"] = "schedule"
+		state["match_stage"] = "calculating"
 		state["active_mode"] = "MATCH"
 		window.invalid = True
 		field_window.invalid = True
@@ -336,13 +405,14 @@ def create_control_display(state: dict, field_window):
 			return
 		if match.played and not elimination_bracket_common.is_most_recent_played(state, match):
 			return
+		restore_test_game()
 		mode_state = state["modes"]["MATCH"]
-		for team in ("red", "blue"):
-			mode_state[team].update(goal=0, exc=0, p1=0, p2=0, major_foul=0, minor_foul=0)
+		games.get_game().reset_scores(mode_state)
 		mode_state["timer_state"] = 0
 		mode_state["timer_started_at"] = 0.0
 		state["current_match"] = match
 		state["current_match_source"] = "bracket"
+		state["match_stage"] = "preview"
 		state["active_mode"] = "MATCH"
 		window.invalid = True
 		field_window.invalid = True
@@ -350,14 +420,16 @@ def create_control_display(state: dict, field_window):
 	def edit_bracket_match(match):
 		if not match.played or not elimination_bracket_common.is_most_recent_played(state, match):
 			return
+		restore_test_game()
 		mode_state = state["modes"]["MATCH"]
-		empty_breakdown = {"goal": 0, "exc": 0, "p1": 0, "p2": 0, "major_foul": 0, "minor_foul": 0}
+		empty_breakdown = games.get_game().new_scores()
 		mode_state["red"].update(match.red_breakdown or empty_breakdown)
 		mode_state["blue"].update(match.blue_breakdown or empty_breakdown)
 		mode_state["timer_state"] = 2
 		mode_state["timer_started_at"] = 0.0
 		state["current_match"] = match
 		state["current_match_source"] = "bracket"
+		state["match_stage"] = "calculating"
 		state["active_mode"] = "MATCH"
 		window.invalid = True
 		field_window.invalid = True
@@ -491,46 +563,42 @@ def create_control_display(state: dict, field_window):
 		)
 		actions.append((shape, label, callback))
 
-	def reset_controller_goals():
-		controller = state["arduino"]
-		if controller is None:
-			return
-		for mode_state in state["modes"].values():
-			mode_state["red"]["goal"] = 0
-			mode_state["blue"]["goal"] = 0
-		try:
-			controller.resetScore()
-		except Exception as error:
-			state["arduino"] = None
-			print(f"Could not reset field controller score: {error}")
-
 	def start_mode():
 		mode_name = state["active_mode"] if state["active_mode"] in state["modes"] else "MATCH"
+		if mode_name == "MATCH" and (state["current_match"] is None or state.get("match_stage") != "preview"):
+			return
 		mode_state = state["modes"][mode_name]
-		for team in ("red", "blue"):
-			mode_state[team]["goal"] = 0
-		reset_controller_goals()
-		mode_state["timer_state"] = 1
-		mode_state["timer_started_at"] = scoring_common.start_timestamp()
-		sound_effects.start_new_timer(mode_state)
+		games.get_game().prepare_start(mode_state)
+		games.get_game().reset_controller(state)
+		if mode_name == "MATCH":
+			match_flow.begin(state)
+		else:
+			mode_state["timer_state"] = 1
+			mode_state["timer_started_at"] = scoring_common.start_timestamp()
+			sound_effects.start_new_timer(mode_state)
 
 	def reset_mode():
 		mode_name = state["active_mode"] if state["active_mode"] in state["modes"] else "MATCH"
 		mode_state = state["modes"][mode_name]
-		for team in ("red", "blue"):
-			mode_state[team].update(
-				goal=0, exc=0, p1=0, p2=0, major_foul=0, minor_foul=0
-			)
+		games.get_game().reset_scores(mode_state)
 		mode_state["timer_state"] = 0
 		mode_state["timer_started_at"] = 0.0
-		reset_controller_goals()
+		if mode_name == "MATCH":
+			state["match_stage"] = "preview"
+		games.get_game().reset_controller(state)
 
 	add_action(80, "START MATCH", start_mode, (42, 125, 72))
 	add_action(330, "RESET MATCH", reset_mode, (150, 103, 28))
+	flip_button = pyglet.shapes.RoundedRectangle(8, 70, 140, 68, radius=8, color=TAB_INACTIVE)
+	flip_label = pyglet.text.Label(
+		"FLIP", font_name=FONT_NAME, font_size=16 * CONTROL_FONT_SCALE, weight="bold",
+		x=78, y=104, anchor_x="center", anchor_y="center", color=WHITE,
+	)
 
 	# Offline testing only: forces the timer to 0:00 so a match can be saved without hardware.
 	def end_match():
 		state["modes"]["MATCH"]["timer_state"] = 2
+		state["match_stage"] = "calculating"
 
 	end_match_button = pyglet.shapes.RoundedRectangle(
 		1650, 70, 140, 68, radius=8 * CONTROL_SCALE_X, color=(103, 58, 141),
@@ -547,18 +615,28 @@ def create_control_display(state: dict, field_window):
 	DISABLED_COLOR = (60, 63, 68)
 
 	back_save_button = pyglet.shapes.RoundedRectangle(
-		580 * CONTROL_SCALE_X, 70, 240 * CONTROL_SCALE_X, 68,
+		580 * CONTROL_SCALE_X, 70, 150 * CONTROL_SCALE_X, 68,
 		radius=8 * CONTROL_SCALE_X, color=BACK_COLOR,
 	)
 	back_save_label = pyglet.text.Label(
 		"BACK", font_name=FONT_NAME, font_size=22 * CONTROL_FONT_SCALE, weight="bold",
-		x=700 * CONTROL_SCALE_X, y=104, anchor_x="center", anchor_y="center", color=WHITE,
+		x=655 * CONTROL_SCALE_X, y=104, anchor_x="center", anchor_y="center", color=WHITE,
 	)
+	post_button = pyglet.shapes.RoundedRectangle(740 * CONTROL_SCALE_X, 70, 80 * CONTROL_SCALE_X, 68, radius=8, color=DISABLED_COLOR)
+	post_label = pyglet.text.Label("POST\nSCORE", font_name=FONT_NAME, font_size=14 * CONTROL_FONT_SCALE, weight="bold", x=780 * CONTROL_SCALE_X, y=104, anchor_x="center", anchor_y="center", multiline=True, width=160, align="center", color=WHITE)
+	test_button = pyglet.shapes.RoundedRectangle(700, 300, 400, 70, radius=8, color=SAVE_COLOR)
+	test_label = pyglet.text.Label("PLAY TEST MATCH", font_name=FONT_NAME, font_size=24, weight="bold", x=900, y=335, anchor_x="center", anchor_y="center", color=WHITE)
+	test_heading = pyglet.text.Label("TEST SCHEDULE     Q1     Team A / Team B  vs  Team C / Team D", font_name=FONT_NAME, font_size=24, x=900, y=450, anchor_x="center", anchor_y="center", color=WHITE)
+	test_game_button = pyglet.shapes.RoundedRectangle(700, 550, 400, 42, radius=8, color=(65, 93, 120))
+	test_game_label = pyglet.text.Label("", font_name=FONT_NAME, font_size=20, weight="bold", x=900, y=571, anchor_x="center", anchor_y="center", color=WHITE)
+	test_game = None
+	test_game_menu_open = False
+	test_game_scroll = 0
 
 	def back_save_state():
 		mode_state = state["modes"]["MATCH"]
 		text = "SAVE" if mode_state["timer_state"] == 2 else "BACK"
-		enabled = state["current_match"] is not None and mode_state["timer_state"] != 1
+		enabled = state["current_match"] is not None and mode_state["timer_state"] != 1 and state.get("match_stage") != "countdown"
 		return text, enabled
 
 	def handle_back_save():
@@ -586,7 +664,7 @@ def create_control_display(state: dict, field_window):
 					elimination_bracket_common.write_bracket(state)
 				except OSError as error:
 					print(f"Could not save bracket results: {error}")
-			else:
+			elif source == "schedule":
 				try:
 					schedule_io.write_schedule(state["schedule"], tournament_setup.tournament_data_path)
 				except OSError as error:
@@ -598,28 +676,32 @@ def create_control_display(state: dict, field_window):
 		):
 			state["active_mode"] = "EVENT RESULTS"
 		else:
-			state["active_mode"] = "ELIMINATION BRACKET" if source == "bracket" else "MATCH SCHEDULE"
+			state["active_mode"] = "ELIMINATION BRACKET" if source == "bracket" else "MATCH" if source == "test" else "MATCH SCHEDULE"
+		if source == "test":
+			restore_test_game()
+			state["match_stage"] = "test_schedule"
 		window.invalid = True
 		field_window.invalid = True
 
-	# Placeholder match info for system testing; not sourced from a real schedule.
 	match_info_banner = pyglet.shapes.RoundedRectangle(
 		45 * CONTROL_SCALE_X, 5, 810 * CONTROL_SCALE_X, 58,
 		radius=8 * CONTROL_SCALE_X, color=(38, 43, 50),
 	)
 	match_info_number = pyglet.text.Label(
 		"Q0", font_name=FONT_NAME, font_size=22 * CONTROL_FONT_SCALE, weight="bold",
-		x=120 * CONTROL_SCALE_X, y=34, anchor_x="center", anchor_y="center", color=GOLD,
+		x=75 * CONTROL_SCALE_X, y=34, anchor_x="center", anchor_y="center", color=GOLD,
 	)
-	match_info_red = pyglet.text.Label(
-		"TEAM A   \u2022   TEAM B", font_name=FONT_NAME, font_size=18 * CONTROL_FONT_SCALE,
-		weight="bold", x=320 * CONTROL_SCALE_X, y=34, anchor_x="left", anchor_y="center",
-		color=(255, 130, 130),
-	)
-	match_info_blue = pyglet.text.Label(
-		"TEAM C   \u2022   TEAM D", font_name=FONT_NAME, font_size=18 * CONTROL_FONT_SCALE,
-		weight="bold", x=620 * CONTROL_SCALE_X, y=34, anchor_x="left", anchor_y="center",
-		color=(140, 160, 255),
+	match_info_names = [
+		pyglet.text.Label(
+			"", font_name=FONT_NAME, font_size=12 * CONTROL_FONT_SCALE, weight="bold",
+			x=left * CONTROL_SCALE_X, y=y, anchor_x="left", anchor_y="center", color=color,
+		)
+		for left, color in ((110, (255, 130, 130)), (390, (140, 160, 255)))
+		for y in (46, 22)
+	]
+	match_info_timer = pyglet.text.Label(
+		"2:00", font_name=FONT_NAME, font_size=22 * CONTROL_FONT_SCALE, weight="bold",
+		x=770 * CONTROL_SCALE_X, y=34, anchor_x="center", anchor_y="center", color=WHITE,
 	)
 
 	@window.event
@@ -638,6 +720,19 @@ def create_control_display(state: dict, field_window):
 			elimination_bracket_controls[0]()
 		elif state["active_mode"] == "EVENT RESULTS":
 			event_results_controls[0]()
+		elif state["active_mode"] == "MATCH" and state.get("match_stage") == "test_schedule":
+			test_heading.draw()
+			test_button.draw()
+			test_label.draw()
+			test_game_button.draw()
+			selected_test_game = test_game or games.SELECTED_GAME
+			test_game_label.text = f"GAME: {selected_test_game}"
+			test_game_label.draw()
+			if test_game_menu_open:
+				for row, name in enumerate(sorted(games.AVAILABLE_GAMES)[test_game_scroll:test_game_scroll + 5]):
+					row_y = test_game_button.y - (row + 1) * 38
+					pyglet.shapes.Rectangle(test_game_button.x, row_y, test_game_button.width, 38, color=(48, 118, 77) if name == selected_test_game else (45, 51, 59)).draw()
+					pyglet.text.Label(name, font_name=FONT_NAME, font_size=15, x=test_game_button.x + 20, y=row_y + 19, anchor_x="left", anchor_y="center", color=WHITE).draw()
 		else:
 			mode_controls[state["active_mode"]][0]()
 		for mode, shape in tabs.items():
@@ -663,7 +758,7 @@ def create_control_display(state: dict, field_window):
 				shape.color = active_colors[mode] if state["active_mode"] == mode else TAB_INACTIVE
 			shape.draw()
 			tab_labels[mode].draw()
-		if state["active_mode"] in mode_controls:
+		if state["active_mode"] in mode_controls and not (state["active_mode"] == "MATCH" and state.get("match_stage") == "test_schedule"):
 			for shape, label, _callback in actions:
 				shape.draw()
 				label.text = (
@@ -671,24 +766,32 @@ def create_control_display(state: dict, field_window):
 					f"RESET {state['active_mode']}" if label.text.startswith("RESET") else label.text
 				)
 				label.draw()
-		if state["active_mode"] == "MATCH":
+		if state["active_mode"] == "MATCH" and state.get("match_stage") != "test_schedule":
+			flip_button.color = (54, 104, 151) if state.get("match_controls_flipped", False) else TAB_INACTIVE
+			flip_button.draw()
+			flip_label.draw()
 			match = state["current_match"]
 			if match is None:
 				match_info_number.text = "Q0"
-				match_info_red.text = "TEAM A   \u2022   TEAM B"
-				match_info_blue.text = "TEAM C   \u2022   TEAM D"
+				names = ("TEAM A", "TEAM B", "TEAM C", "TEAM D")
 			else:
 				match_info_number.text = f"{match.match_type}{match.match_number}"
-				match_info_red.text = (
-					f"{team_name_lookup(match.red_team_1)}   \u2022   {team_name_lookup(match.red_team_2)}"
-				)
-				match_info_blue.text = (
-					f"{team_name_lookup(match.blue_team_1)}   \u2022   {team_name_lookup(match.blue_team_2)}"
-				)
+				names = tuple(team_name_lookup(team_id) for team_id in (
+					match.red_team_1, match.red_team_2, match.blue_team_1, match.blue_team_2,
+				))
+			match_info_timer.text = match_flow.control_timer_text(state, field_display_match.TIMER_SECONDS)
 			match_info_banner.draw()
 			match_info_number.draw()
-			match_info_red.draw()
-			match_info_blue.draw()
+			for index, (label, name) in enumerate(zip(match_info_names, names)):
+				red_side = index < 2
+				left_column = red_side != state.get("match_controls_flipped", False)
+				label.x = (110 if left_column else 390) * CONTROL_SCALE_X
+				label.font_size = 12 * CONTROL_FONT_SCALE
+				label.text = name
+				while label.content_width > 260 * CONTROL_SCALE_X and label.font_size > 1:
+					label.font_size -= 1
+				label.draw()
+			match_info_timer.draw()
 
 			text, enabled = back_save_state()
 			back_save_label.text = text
@@ -697,18 +800,24 @@ def create_control_display(state: dict, field_window):
 			)
 			back_save_button.draw()
 			back_save_label.draw()
+			post_button.color = SAVE_COLOR if state.get("match_stage") in ("calculating", "results") else DISABLED_COLOR
+			post_button.draw()
+			post_label.draw()
 			if state["arduino"] is None:
 				end_match_button.draw()
 				end_match_label.draw()
 
 	@window.event
 	def on_close():
+		if test_restore_game is not None:
+			games.select_game(test_restore_game)
 		if field_window.context is not None:
 			field_window.close()
 		pyglet.app.exit()
 
 	@window.event
 	def on_mouse_press(x, y, button, modifiers):
+		nonlocal test_game, test_game_menu_open, test_restore_game, test_restore_modes
 		if button != pyglet.window.mouse.LEFT:
 			return
 		for mode, shape in tabs.items():
@@ -721,8 +830,8 @@ def create_control_display(state: dict, field_window):
 					return
 				if mode == "ELIMINATION BRACKET" and state["bracket_type"] is None:
 					return
-				if mode == "MATCH":
-					state["current_match"] = None
+				if mode == "MATCH" and state["current_match"] is None:
+					state["match_stage"] = "test_schedule"
 				state["active_mode"] = mode
 				window.invalid = True
 				field_window.invalid = True
@@ -753,6 +862,39 @@ def create_control_display(state: dict, field_window):
 			if event_results_controls[1](x, y, button, modifiers):
 				window.invalid = True
 				return
+		elif state["active_mode"] == "MATCH" and state.get("match_stage") == "test_schedule":
+			if test_game_button.x <= x <= test_game_button.x + test_game_button.width and test_game_button.y <= y <= test_game_button.y + test_game_button.height:
+				test_game_menu_open = not test_game_menu_open
+				window.invalid = True
+				return
+			if test_game_menu_open:
+				for row, name in enumerate(sorted(games.AVAILABLE_GAMES)[test_game_scroll:test_game_scroll + 5]):
+					row_y = test_game_button.y - (row + 1) * 38
+					if test_game_button.x <= x <= test_game_button.x + test_game_button.width and row_y <= y <= row_y + 38:
+						test_game = name
+						test_game_menu_open = False
+						window.invalid = True
+						return
+				test_game_menu_open = False
+			if test_button.x <= x <= test_button.x + test_button.width and test_button.y <= y <= test_button.y + test_button.height:
+				selected_test_game = test_game or games.SELECTED_GAME
+				if selected_test_game != games.SELECTED_GAME:
+					test_restore_game = games.SELECTED_GAME
+					test_restore_modes = copy.deepcopy(state["modes"])
+					previous_game = games.get_game()
+					games.select_game(selected_test_game)
+					on_game_change(previous_game)
+				state["test_teams"] = [tournament_setup.Team() for _ in range(4)]
+				for index, team in enumerate(state["test_teams"]):
+					team.eventID = index
+					team.name = f"Team {chr(65 + index)}"
+				match = schedule_io.Match()
+				match.match_type, match.match_number = "Q", 1
+				match.red_team_1, match.red_team_2, match.blue_team_1, match.blue_team_2 = 0, 1, 2, 3
+				state["test_schedule"] = [match]
+				run_match(match)
+				state["current_match_source"] = "test"
+			return
 		elif mode_controls[state["active_mode"]][1](x, y):
 			window.invalid = True
 			field_window.invalid = True
@@ -765,6 +907,18 @@ def create_control_display(state: dict, field_window):
 					field_window.invalid = True
 					return
 		if state["active_mode"] == "MATCH":
+			if flip_button.x <= x <= flip_button.x + flip_button.width and flip_button.y <= y <= flip_button.y + flip_button.height:
+				state["match_controls_flipped"] = not state.get("match_controls_flipped", False)
+				mode_controls["MATCH"] = control_display_match.create_controls(
+					window, state["modes"]["MATCH"], FONT_NAME, state["match_controls_flipped"]
+				)
+				window.invalid = True
+				return
+			if post_button.x <= x <= post_button.x + post_button.width and post_button.y <= y <= post_button.y + post_button.height:
+				if state.get("match_stage") in ("calculating", "results") and state["current_match"] is not None:
+					state["match_stage"] = "results"
+					field_window.invalid = True
+				return
 			_text, enabled = back_save_state()
 			if (
 				enabled
@@ -823,7 +977,15 @@ def create_control_display(state: dict, field_window):
 
 	@window.event
 	def on_mouse_scroll(x, y, scroll_x, scroll_y):
-		if state["active_mode"] == "MATCH SCHEDULE":
+		nonlocal test_game_scroll
+		if state["active_mode"] == "MATCH" and state.get("match_stage") == "test_schedule" and test_game_menu_open:
+			if test_game_button.x <= x <= test_game_button.x + test_game_button.width and test_game_button.y - 5 * 38 <= y <= test_game_button.y + test_game_button.height:
+				test_game_scroll = min(max(0, test_game_scroll - int(scroll_y)), max(0, len(games.AVAILABLE_GAMES) - 5))
+				window.invalid = True
+		elif state["active_mode"] == "TOURNAMENT SETUP":
+			if setup_controls[5](x, y, scroll_x, scroll_y):
+				window.invalid = True
+		elif state["active_mode"] == "MATCH SCHEDULE":
 			if match_schedule_controls[2](x, y, scroll_x, scroll_y):
 				window.invalid = True
 		elif state["active_mode"] == "ALLIANCE SELECTION":
@@ -839,14 +1001,8 @@ def create_control_display(state: dict, field_window):
 def create_initial_state() -> dict:
 	def new_mode_state():
 		return {
-			"red": {
-				"goal": 0, "exc": 0, "p1": 0, "p2": 0,
-				"major_foul": 0, "minor_foul": 0,
-			},
-			"blue": {
-				"goal": 0, "exc": 0, "p1": 0, "p2": 0,
-				"major_foul": 0, "minor_foul": 0,
-			},
+			"red": games.get_game().new_scores(),
+			"blue": games.get_game().new_scores(),
 			"timer_state": 0,
 			"timer_started_at": 0.0,
 		}
@@ -862,6 +1018,8 @@ def create_initial_state() -> dict:
 		"schedule_finalized": False,
 		"current_match": None,
 		"current_match_source": "schedule",
+		"match_stage": "test_schedule",
+		"match_controls_flipped": False,
 		"alliance_state": {
 			"team_status": {},
 			"accept_order": [],
@@ -875,8 +1033,8 @@ def create_initial_state() -> dict:
 def main() -> None:
 	state = create_initial_state()
 	try:
-		arduino = serialInterface.ArduinoInterface()
-		print("Field controller connected")
+		arduino = games.get_game().connect_controller()
+		print("Field controller connected" if arduino is not None else "No field controller configured; using manual controls")
 	except Exception as error:
 		arduino = None
 		print(f"Field controller not connected, using manual goal controls: {error}")
@@ -886,19 +1044,12 @@ def main() -> None:
 	control_window = create_control_display(state, field_window)
 
 	def refresh_windows(_delta_time):
-		if state["arduino"] is not None:
-			mode_name = state["active_mode"] if state["active_mode"] in state["modes"] else "MATCH"
-			mode_state = state["modes"][mode_name]
-			try:
-				red_goals, blue_goals = state["arduino"].updateGoals(
-					mode_state["red"]["goal"], mode_state["blue"]["goal"]
-				)
-			except Exception as error:
-				print(f"Field controller disconnected; using manual goal controls: {error}")
-				state["arduino"] = None
-			else:
-				mode_state["red"]["goal"] = red_goals
-				mode_state["blue"]["goal"] = blue_goals
+		previous_match_stage = state.get("match_stage")
+		match_flow.update(state, field_display_match.TIMER_SECONDS)
+		if previous_match_stage == "running" and state.get("match_stage") == "calculating":
+			state["active_mode"] = "MATCH"
+		mode_name = state["active_mode"] if state["active_mode"] in state["modes"] else "MATCH"
+		games.get_game().update_controller(state, state["modes"][mode_name])
 		control_window.invalid = True
 		field_window.invalid = True
 

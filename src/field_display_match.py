@@ -1,17 +1,12 @@
-from pathlib import Path
-
 import pyglet
 
 try:
-	from .scoring_common import (
-		GOAL_RP_THRESHOLD, PARK_RP_THRESHOLD, calc_match_score,
-		goal_points, parking_points, timer_text,
-	)
+	from . import games, season_logo
+	from .scoring_common import timer_text
 except ImportError:
-	from scoring_common import (
-		GOAL_RP_THRESHOLD, PARK_RP_THRESHOLD, calc_match_score,
-		goal_points, parking_points, timer_text,
-	)
+	import games
+	import season_logo
+	from scoring_common import timer_text
 
 RED = (166, 25, 25)
 BLUE = (26, 30, 171)
@@ -24,6 +19,7 @@ TIMER_SECONDS = 120
 
 
 def create_renderer(window, state: dict, font_name: str, app_state: dict | None = None):
+	game = games.get_game()
 	width = window.width
 	height = window.height
 	scale_x = width / FIELD_WIDTH
@@ -44,10 +40,9 @@ def create_renderer(window, state: dict, font_name: str, app_state: dict | None 
 		width * 0.5 - 2 * border, height * 0.34 - 2 * border,
 		radius=radius - border, color=(0, 0, 0),
 	)
-	logo_path = Path(__file__).resolve().parents[1] / "resources" / "liftoff_logo.png"
-	logo_image = pyglet.image.load(str(logo_path))
+	logo_image = season_logo.load_image()
 	logo_size = 600 * scale_y
-	logo = pyglet.sprite.Sprite(logo_image)
+	logo = season_logo.SeasonLogo(logo_image)
 	logo.scale_x = logo_size / logo_image.width
 	logo.scale_y = logo_size / logo_image.height
 	logo.x = (width - logo_size) / 2
@@ -87,39 +82,37 @@ def create_renderer(window, state: dict, font_name: str, app_state: dict | None 
 	)
 	subscore_labels = []
 	for team_key, team_x in (("red", width * 0.2), ("blue", width * 0.8)):
-		for score_key, title, top_fraction in (
-			("goal", "GOAL", 0.75),
-			("exc", "EXCL", 0.8),
-			("p1", "PRK1", 0.85),
-			("p2", "PRK2", 0.9),
-			("foul", "FOUL", 0.95),
-		):
+		for index, (title, _value) in enumerate(game.match_subscores(game.new_scores())):
 			label = pyglet.text.Label(
 				"", font_name=font_name, font_size=subscore_font_size, weight="bold",
-				color=WHITE, x=team_x, y=height * (1 - top_fraction),
+				color=WHITE, x=team_x, y=height * (0.25 - index * 0.05),
 				anchor_x="center", anchor_y="center",
 			)
-			subscore_labels.append((label, team_key, score_key, title))
+			subscore_labels.append((label, team_key, index))
 
-	rp_box_width = width * 0.085
-	rp_box_height = height * 0.05
 	rp_box_gap = width * 0.01
+	rp_count = len(game.RP_NAMES)
+	rp_box_width = min(width * 0.115, (width * 0.38 - rp_box_gap * max(0, rp_count - 1)) / max(1, rp_count))
+	rp_box_height = height * 0.07
+	rp_center_y = height * 0.205
 	rp_boxes = []
 	for team_key, team_x in (("red", width * 0.2), ("blue", width * 0.8)):
-		total_width = rp_box_width * 2 + rp_box_gap
+		total_width = rp_box_width * len(game.RP_NAMES) + rp_box_gap * max(0, len(game.RP_NAMES) - 1)
 		start_x = team_x - total_width / 2
-		for index, (kind, title) in enumerate((("goal", "GOAL RP"), ("park", "PARK RP"))):
+		for index, title in enumerate(game.RP_NAMES):
 			box_x = start_x + index * (rp_box_width + rp_box_gap)
-			box_y = height * 0.55 - rp_box_height / 2
+			box_y = rp_center_y - rp_box_height / 2
 			shape = pyglet.shapes.Rectangle(
 				box_x, box_y, rp_box_width, rp_box_height, color=RP_GREY,
 			)
 			label = pyglet.text.Label(
-				title, font_name=font_name, font_size=int(height / 70), weight="bold",
-				color=WHITE, x=box_x + rp_box_width / 2, y=height * 0.55,
+				title, font_name=font_name, font_size=int(height * 0.022), weight="bold",
+				color=WHITE, x=box_x + rp_box_width / 2, y=rp_center_y,
 				anchor_x="center", anchor_y="center",
 			)
-			rp_boxes.append((shape, label, team_key, kind))
+			while label.content_width > rp_box_width * 0.9 and label.font_size > 1:
+				label.font_size -= 1
+			rp_boxes.append((shape, label, team_key, index))
 
 	def team_name(team_id):
 		for team in (app_state or {}).get("teams", ()):
@@ -149,7 +142,7 @@ def create_renderer(window, state: dict, font_name: str, app_state: dict | None 
 			("red", red_label, width * 0.2),
 			("blue", blue_label, width * 0.8),
 		):
-			label.text = str(calc_match_score(state[team_key]))
+			label.text = str(game.calc_match_score(state[team_key]))
 			label.x = x
 			label.y = height * 0.4
 			label.draw()
@@ -162,23 +155,17 @@ def create_renderer(window, state: dict, font_name: str, app_state: dict | None 
 		match_number_label.draw()
 		red_teams_label.draw()
 		blue_teams_label.draw()
-		for shape, label, team_key, kind in rp_boxes:
+		for shape, label, team_key, index in rp_boxes:
 			scores = state[team_key]
-			met = (
-				goal_points(scores) >= GOAL_RP_THRESHOLD if kind == "goal"
-				else parking_points(scores) >= PARK_RP_THRESHOLD
-			)
+			met = game.rp_indicators(scores)[index][1]
 			shape.color = GOLD if met else RP_GREY
 			label.color = (20, 20, 20) if met else WHITE
 			shape.draw()
 			label.draw()
 		if state["timer_state"] == 2:
-			for label, team_key, score_key, title in subscore_labels:
+			for label, team_key, index in subscore_labels:
 				scores = state[team_key]
-				if score_key == "foul":
-					value = scores["major_foul"] * 15 + scores["minor_foul"] * 5
-				else:
-					value = scores[score_key]
+				title, value = game.match_subscores(scores)[index]
 				label.text = f"{title}: {value}"
 				label.draw()
 

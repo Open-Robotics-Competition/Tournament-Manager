@@ -1,11 +1,12 @@
-from pathlib import Path
-
 import pyglet
 
 try:
-	from .scoring_common import calc_solo_score, timer_text
+	from . import games, season_logo
+	from .scoring_common import timer_text
 except ImportError:
-	from scoring_common import calc_solo_score, timer_text
+	import games
+	import season_logo
+	from scoring_common import timer_text
 
 RED = (166, 25, 25)
 GOLD = (255, 190, 0)
@@ -16,6 +17,7 @@ TIMER_SECONDS = 60
 
 
 def create_renderer(window, state: dict, font_name: str):
+	game = games.get_game()
 	width = window.width
 	height = window.height
 	scale_x = width / FIELD_WIDTH
@@ -33,10 +35,9 @@ def create_renderer(window, state: dict, font_name: str):
 		width * 0.5 - 2 * border, height * 0.34 - 2 * border,
 		radius=corner_radius - border, color=(0, 0, 0),
 	)
-	logo_path = Path(__file__).resolve().parents[1] / "resources" / "liftoff_logo.png"
-	logo_image = pyglet.image.load(str(logo_path))
+	logo_image = season_logo.load_image()
 	logo_size = 900 * scale_y
-	logo = pyglet.sprite.Sprite(logo_image)
+	logo = season_logo.SeasonLogo(logo_image)
 	logo.scale_x = logo_size / logo_image.width
 	logo.scale_y = logo_size / logo_image.height
 	logo.x = width * 0.75 - logo_size / 2
@@ -66,17 +67,13 @@ def create_renderer(window, state: dict, font_name: str):
 		anchor_x="center", anchor_y="center",
 	)
 	subscore_labels = []
-	for score_key, title, top_fraction in (
-		("goal", "GOAL", 0.8),
-		("exc", "EXCL", 0.85),
-		("p1", "PARK", 0.9),
-	):
+	for index, (title, _value) in enumerate(game.solo_subscores(game.new_scores())):
 		label = pyglet.text.Label(
 			"", font_name=font_name, font_size=subscore_font_size, weight="bold",
-			color=WHITE, x=width * 0.2, y=height * (1 - top_fraction),
+			color=WHITE, x=width * 0.2, y=height * (0.2 - index * 0.05),
 			anchor_x="center", anchor_y="center",
 		)
-		subscore_labels.append((label, score_key, title))
+		subscore_labels.append((label, index))
 
 	def draw():
 		window.clear()
@@ -92,14 +89,15 @@ def create_renderer(window, state: dict, font_name: str):
 		score_box.draw()
 		score_face.draw()
 		red_scores = state["red"]
-		score_label.text = str(calc_solo_score(red_scores))
+		score_label.text = str(game.calc_solo_score(red_scores))
 		score_label.draw()
 
 		timer_label.text = timer_text(state, TIMER_SECONDS)
 		timer_label.draw()
 		if state["timer_state"] == 2:
-			for label, score_key, title in subscore_labels:
-				label.text = f"{title}: {red_scores[score_key]}"
+			for label, index in subscore_labels:
+				title, value = game.solo_subscores(red_scores)[index]
+				label.text = f"{title}: {value}"
 				label.draw()
 
 	return draw

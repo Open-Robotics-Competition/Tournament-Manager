@@ -2,21 +2,22 @@ import csv
 from pathlib import Path
 
 try:
+	from . import games
 	from .Match import Match
 	from .Team import Team
 except ImportError:
+	import games
 	from Match import Match
 	from Team import Team
 
 SCHEDULE_FILENAME = "schedule.txt"
 SCHEDULE_FINAL_FILENAME = "schedule_final.txt"
-BREAKDOWN_KEYS = ("goal", "exc", "p1", "p2", "major_foul", "minor_foul")
 
 
 def _serialize_breakdown(breakdown: dict[str, int] | None) -> str:
 	if not breakdown:
 		return ""
-	return ";".join(f"{key}:{breakdown.get(key, 0)}" for key in BREAKDOWN_KEYS)
+	return ";".join(f"{key}:{breakdown.get(key, 0)}" for key in games.get_game().BREAKDOWN_KEYS)
 
 
 def _deserialize_breakdown(text: str) -> dict[str, int] | None:

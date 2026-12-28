@@ -6,10 +6,12 @@ import pyglet
 from pyglet.window import key
 
 try:
-	from . import schedule_io
+	from . import games, schedule_io, season_logo
 	from .Team import Team
 except ImportError:
+	import games
 	import schedule_io
+	import season_logo
 	from Team import Team
 
 WHITE = (255, 255, 255)
@@ -47,13 +49,15 @@ def _validate_tournament_data() -> bool:
 	return bool(teams) and bool(schedule)
 
 
-def create_controls(state: dict, font_name: str, window):
+def create_controls(state: dict, font_name: str, window, on_game_change=None):
 	window.switch_to()
 	scale_x = window.width / 900
 	font_scale = math.sqrt(scale_x)
 	input_text = ""
 	cursor_position = 0
 	input_focused = False
+	game_menu_open = False
+	game_scroll = 0
 	input_box = pyglet.shapes.Rectangle(70 * scale_x, 125, 760 * scale_x, 390, color=(16, 19, 24))
 	input_border = pyglet.shapes.Rectangle(68 * scale_x, 123, 764 * scale_x, 394, color=(190, 196, 204))
 	input_label = pyglet.text.Label(
@@ -77,6 +81,10 @@ def create_controls(state: dict, font_name: str, window):
 		"Separate names with commas", font_name=font_name, font_size=16,
 		x=70 * scale_x, y=540, anchor_x="left", anchor_y="center", color=(185, 192, 202, 255),
 	)
+	game_button = pyglet.shapes.RoundedRectangle(490 * scale_x, 535, 190 * scale_x, 42, radius=6 * scale_x, color=(65, 93, 120))
+	game_label = pyglet.text.Label("", font_name=font_name, font_size=16, weight="bold", x=585 * scale_x, y=556, anchor_x="center", anchor_y="center", color=WHITE)
+	game_menu_row_height = 38
+	game_menu_rows = 5
 	update_shape = pyglet.shapes.RoundedRectangle(53 * scale_x, 8, 210 * scale_x, 58, radius=8 * scale_x, color=BUTTON)
 	update_label = pyglet.text.Label(
 		"UPDATE TEAM LIST", font_name=font_name, font_size=15 * font_scale, weight="bold",
@@ -107,8 +115,8 @@ def create_controls(state: dict, font_name: str, window):
 		x=70 * scale_x, y=96, anchor_x="left", anchor_y="center", color=WHITE,
 	)
 	logo_size = 64 * scale_x
-	logo_image = pyglet.image.load(str(Path(__file__).resolve().parents[1] / "resources" / "liftoff_logo.png"))
-	logo = pyglet.sprite.Sprite(logo_image)
+	logo_image = season_logo.load_image()
+	logo = season_logo.SeasonLogo(logo_image)
 	logo.scale_x = logo_size / logo_image.width
 	logo.scale_y = logo_size / logo_image.height
 	logo.x = (40 + 820) * scale_x - logo_size - 10 * scale_x
@@ -184,6 +192,15 @@ def create_controls(state: dict, font_name: str, window):
 		input_label.y = input_box.y + input_box.height - 12
 		input_label.height = input_box.height - 24
 		input_label.draw()
+		game_button.draw()
+		game_label.text = f"GAME: {games.SELECTED_GAME}"
+		game_label.draw()
+		if game_menu_open:
+			game_names = sorted(games.AVAILABLE_GAMES)
+			for row, name in enumerate(game_names[game_scroll:game_scroll + game_menu_rows]):
+				row_y = game_button.y - (row + 1) * game_menu_row_height
+				pyglet.shapes.Rectangle(game_button.x, row_y, game_button.width, game_menu_row_height, color=BUTTON if name == games.SELECTED_GAME else (45, 51, 59)).draw()
+				pyglet.text.Label(name, font_name=font_name, font_size=15, x=game_button.x + 10 * scale_x, y=row_y + game_menu_row_height / 2, anchor_x="left", anchor_y="center", color=WHITE).draw()
 		update_shape.draw()
 		update_label.draw()
 		paste_shape.draw()
@@ -195,7 +212,27 @@ def create_controls(state: dict, font_name: str, window):
 		status.draw()
 
 	def handle_click(x, y, buttons, modifiers):
-		nonlocal input_text, input_focused, cursor_position
+		nonlocal input_text, input_focused, cursor_position, game_menu_open
+		if game_button.x <= x <= game_button.x + game_button.width and game_button.y <= y <= game_button.y + game_button.height:
+			input_focused = False
+			game_menu_open = not game_menu_open
+			return True
+		if game_menu_open:
+			game_names = sorted(games.AVAILABLE_GAMES)
+			for row, name in enumerate(game_names[game_scroll:game_scroll + game_menu_rows]):
+				row_y = game_button.y - (row + 1) * game_menu_row_height
+				if game_button.x <= x <= game_button.x + game_button.width and row_y <= y <= row_y + game_menu_row_height:
+					game_menu_open = False
+					if name != games.SELECTED_GAME:
+						if state["schedule_finalized"]:
+							status.text = "Cannot change game after the schedule is finalized"
+						else:
+							previous_game = games.get_game()
+							games.select_game(name)
+							if on_game_change is not None:
+								on_game_change(previous_game)
+					return True
+			game_menu_open = False
 		if update_shape.x <= x <= update_shape.x + update_shape.width and update_shape.y <= y <= update_shape.y + update_shape.height:
 			input_focused = False
 			update_team_list()
@@ -266,7 +303,15 @@ def create_controls(state: dict, font_name: str, window):
 			input_text = ""
 			cursor_position = 0
 
-	return draw, handle_click, handle_text, handle_text_motion, handle_key_press
+	def handle_scroll(x, y, scroll_x, scroll_y):
+		nonlocal game_scroll
+		menu_bottom = game_button.y - game_menu_rows * game_menu_row_height
+		if not game_menu_open or not (game_button.x <= x <= game_button.x + game_button.width and menu_bottom <= y <= game_button.y + game_button.height):
+			return False
+		game_scroll = min(max(0, game_scroll - int(scroll_y)), max(0, len(games.AVAILABLE_GAMES) - game_menu_rows))
+		return True
+
+	return draw, handle_click, handle_text, handle_text_motion, handle_key_press, handle_scroll
 
 
 
@@ -286,8 +331,8 @@ def create_field_renderer(window, state: dict, font_name: str):
 		anchor_x="center", anchor_y="center", color=WHITE,
 	)
 	logo_size = window.height * 0.16
-	logo_image = pyglet.image.load(str(Path(__file__).resolve().parents[1] / "resources" / "liftoff_logo.png"))
-	logo = pyglet.sprite.Sprite(logo_image)
+	logo_image = season_logo.load_image()
+	logo = season_logo.SeasonLogo(logo_image)
 	logo.scale_x = logo_size / logo_image.width
 	logo.scale_y = logo_size / logo_image.height
 	logo.x = window.width - logo_size - window.width * 0.02

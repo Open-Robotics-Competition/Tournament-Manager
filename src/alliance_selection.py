@@ -4,11 +4,12 @@ from pathlib import Path
 import pyglet
 
 try:
-	from . import calculate_rankings, tournament_setup
+	from . import calculate_rankings, season_logo, tournament_setup
 	from . import elimination_bracket_common as bracket_common
 	from . import elimination_bracket_single, elimination_bracket_double
 except ImportError:
 	import calculate_rankings
+	import season_logo
 	import tournament_setup
 	import elimination_bracket_common as bracket_common
 	import elimination_bracket_single
@@ -513,12 +514,12 @@ def create_field_renderer(window, state: dict, font_name: str):
 	).content_width
 	min_text_zone_w = name_probe_width + width * 0.02
 	logo_gap = width * 0.015
-	logo_image = pyglet.image.load(str(Path(__file__).resolve().parents[1] / "resources" / "liftoff_logo.png"))
+	logo_image = season_logo.load_image()
 	logo_size = max(0.0, min(
 		teams_viewport_top - teams_viewport_bottom,
 		(teams_right_full - teams_left) - min_text_zone_w - logo_gap,
 	))
-	logo = pyglet.sprite.Sprite(logo_image)
+	logo = season_logo.SeasonLogo(logo_image)
 	logo.scale_x = logo_size / logo_image.width
 	logo.scale_y = logo_size / logo_image.height
 	logo.x = teams_right_full - logo_size

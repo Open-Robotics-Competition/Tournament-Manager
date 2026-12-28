@@ -1,8 +1,12 @@
-from pathlib import Path
 import math
 
 import pyglet
 from pyglet.window import key
+
+try:
+	from . import season_logo
+except ImportError:
+	import season_logo
 
 WHITE = (255, 255, 255)
 PANEL = (38, 43, 50)
@@ -228,10 +232,9 @@ def create_field_renderer(window, font_name: str):
 	width = window.width
 	height = window.height
 	background = pyglet.shapes.Rectangle(0, 0, width, height, color=(18, 20, 25))
-	logo_path = Path(__file__).resolve().parents[1] / "resources" / "liftoff_logo.png"
-	logo_image = pyglet.image.load(str(logo_path))
+	logo_image = season_logo.load_image()
 	logo_size = min(height * 0.58, width * 0.58)
-	logo = pyglet.sprite.Sprite(logo_image)
+	logo = season_logo.SeasonLogo(logo_image)
 	logo.scale_x = logo_size / logo_image.width
 	logo.scale_y = logo_size / logo_image.height
 	logo.x = (width - logo_size) / 2

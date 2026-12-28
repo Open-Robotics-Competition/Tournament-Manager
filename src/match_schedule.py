@@ -1,14 +1,14 @@
 import time
-from pathlib import Path
 
 import pyglet
 from pyglet import gl
 
 try:
-	from . import calculate_rankings
+	from . import calculate_rankings, season_logo
 	from .field_display_match import FIELD_WIDTH, FIELD_HEIGHT
 except ImportError:
 	import calculate_rankings
+	import season_logo
 	from field_display_match import FIELD_WIDTH, FIELD_HEIGHT
 
 WHITE = (255, 255, 255)
@@ -228,10 +228,10 @@ def create_field_renderer(window, state: dict, font_name: str):
 		x=(divider_x + width) / 2, y=height * 0.93, anchor_x="center", anchor_y="center", color=WHITE,
 	)
 	corner_logo_size = height * 0.1
-	corner_logo_image = pyglet.image.load(str(Path(__file__).resolve().parents[1] / "resources" / "liftoff_logo.png"))
+	corner_logo_image = season_logo.load_image()
 	corner_logos = []
 	for corner_x in (width * 0.02, width - corner_logo_size - width * 0.02):
-		corner_logo = pyglet.sprite.Sprite(corner_logo_image)
+		corner_logo = season_logo.SeasonLogo(corner_logo_image)
 		corner_logo.scale_x = corner_logo_size / corner_logo_image.width
 		corner_logo.scale_y = corner_logo_size / corner_logo_image.height
 		corner_logo.x = corner_x
@@ -267,7 +267,9 @@ def create_field_renderer(window, state: dict, font_name: str):
 	column_match_x = width * 0.045
 	column_red_x = width * 0.11
 	column_blue_x = width * 0.30
-	column_score_x = width * 0.48
+	score_probe = pyglet.text.Label("999-999", font_name=font_name, font_size=int(24 * scale_y), weight="bold")
+	score_column_width = score_probe.content_width
+	column_score_x = divider_x - width * 0.03 - score_column_width / 2
 	column_heading_match = pyglet.text.Label(
 		"MATCH", font_name=font_name, font_size=int(20 * scale_y), weight="bold",
 		x=column_match_x, y=height * 0.85, anchor_x="left", anchor_y="center", color=WHITE,
@@ -302,6 +304,14 @@ def create_field_renderer(window, state: dict, font_name: str):
 			if team.eventID == team_id:
 				return f"{prefix}{team.name}"
 		return f"{prefix}Unknown team {team_id}"
+
+	def fit_team_names(label, names, available_width):
+		probe = pyglet.text.Label("", font_name=font_name, font_size=label.font_size)
+		for name in names:
+			probe.text = name
+			while probe.content_width > available_width and label.font_size > 1:
+				label.font_size -= 1
+				probe.font_size = label.font_size
 
 	def refresh_rows():
 		nonlocal rows, last_schedule_signature
@@ -341,9 +351,11 @@ def create_field_renderer(window, state: dict, font_name: str):
 			blue_names = pyglet.text.Label(
 				f"{team_name(match.blue_team_1, surrogate_ids)}\n{team_name(match.blue_team_2, surrogate_ids)}",
 				font_name=font_name, font_size=int(18 * scale_y), x=column_blue_x,
-				y=row_top - row_height / 2, width=column_score_x - column_blue_x - 10 * scale_x,
+				y=row_top - row_height / 2, width=column_score_x - score_column_width / 2 - column_blue_x - 10 * scale_x,
 				multiline=True, align="left", anchor_x="left", anchor_y="center", color=WHITE,
 			)
+			fit_team_names(red_names, red_names.text.split("\n"), red_names.width)
+			fit_team_names(blue_names, blue_names.text.split("\n"), blue_names.width)
 			if match.played:
 				red_score = max(0, match.red_score)
 				blue_score = max(0, match.blue_score)
@@ -396,6 +408,7 @@ def create_field_renderer(window, state: dict, font_name: str):
 				x=team_col_x, y=row_top - row_height / 2, width=wl_col_x - team_col_x - 10 * scale_x,
 				anchor_x="left", anchor_y="center", color=WHITE,
 			)
+			fit_team_names(team_label, (entry["team"].name,), wl_col_x - team_col_x - 30 * scale_x)
 			wl_label = pyglet.text.Label(
 				f"{entry['wins']}-{entry['losses']}", font_name=font_name, font_size=int(18 * scale_y),
 				x=wl_col_x, y=row_top - row_height / 2, anchor_x="center", anchor_y="center", color=WHITE,
